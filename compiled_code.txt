@@ -1,0 +1,650 @@
+//MY CODE
+//START OF crypto.service.js
+const crypto = require('crypto');
+
+// Load secrets from environment variables
+const masterKey = Buffer.from(process.env.MASTER_ENCRYPTION_KEY, 'hex');
+const nidPepper = process.env.NID_PEPPER;
+
+if (!nidPepper) {
+    throw new Error('NID_PEPPER is not defined in environment variables.');
+}
+
+const ALGORITHM = 'aes-256-gcm';
+const IV_LENGTH = 12; // GCM standard IV length is 12 bytes
+const AUTH_TAG_LENGTH = 16; // GCM standard auth tag length is 16 bytes
+
+/**
+ * Creates a deterministic, pseudonymous hash of a National ID for database lookups.
+ * Uses HMAC-SHA256 with a system-wide pepper.
+ * @param {string} nid - The plaintext National ID.
+ * @returns {string} - The resulting HMAC hash as a hex string.
+ */
+function createNidLookupHash(nid) {
+    return crypto
+        .createHmac('sha256', nidPepper)
+        .update(nid)
+        .digest('hex');
+}
+
+/**
+ * Encrypts a TOTP secret using AES-256-GCM.
+ * @param {string} text - The plaintext TOTP secret.
+ * @returns {Buffer} - A single buffer containing [iv | authTag | ciphertext].
+ */
+function encryptSecret(text) {
+    const iv = crypto.randomBytes(IV_LENGTH);
+    const cipher = crypto.createCipheriv(ALGORITHM, masterKey, iv);
+    const encrypted = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    return Buffer.concat([iv, authTag, encrypted]);
+}
+
+/**
+ * Decrypts a TOTP secret encrypted with AES-256-GCM.
+ * @param {Buffer} encryptedBuffer - The buffer from the database.
+ * @returns {string} - The decrypted plaintext TOTP secret.
+ */
+function decryptSecret(encryptedBuffer) {
+    const iv = encryptedBuffer.slice(0, IV_LENGTH);
+    const authTag = encryptedBuffer.slice(IV_LENGTH, IV_LENGTH + AUTH_TAG_LENGTH);
+    const encrypted = encryptedBuffer.slice(IV_LENGTH + AUTH_TAG_LENGTH);
+
+    const decipher = crypto.createDecipheriv(ALGORITHM, masterKey, iv);
+    decipher.setAuthTag(authTag);
+
+    const decrypted = Buffer.concat([decipher.update(encrypted, 'binary'), decipher.final()]);
+    return decrypted.toString('utf8');
+}
+
+
+module.exports = {
+    createNidLookupHash,
+    encryptSecret,
+    decryptSecret,
+};
+//END OF crypto.service.js
+
+//START OF docker-compose.yml
+# docker-compose.yml
+version: '3.8'
+services:
+  db:
+    image: postgres:latest
+    container_name: zero-trust-db
+    restart: always
+    environment:
+      POSTGRES_USER: Philopater
+      POSTGRES_PASSWORD: vJrgnohSiBxiLDJA
+      POSTGRES_DB: totpdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+volumes:
+  postgres-data:
+//END OF docker-compose.yml
+
+//START OF index.html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Admin Onboarding Portal</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: #121212;
+      color: #e0e0e0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      margin: 0;
+    }
+    .container {
+      width: 100%;
+      max-width: 400px;
+      background-color: #1e1e1e;
+      padding: 2rem;
+      border-radius: 8px;
+      box-shadow: 0 4px 15px rgba(0, 0, 0, 0.5);
+      text-align: center;
+    }
+    h1 {
+      color: #ffffff;
+      margin-bottom: 1.5rem;
+    }
+    form {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+    label {
+      text-align: left;
+      font-weight: bold;
+      color: #bbbbbb;
+    }
+    input[type="text"] {
+      padding: 0.8rem;
+      border-radius: 4px;
+      border: 1px solid #444;
+      background-color: #333;
+      color: #e0e0e0;
+      font-size: 1rem;
+    }
+    button {
+      padding: 0.8rem;
+      border-radius: 4px;
+      border: none;
+      background-color: #007bff;
+      color: white;
+      font-size: 1rem;
+      font-weight: bold;
+      cursor: pointer;
+      transition: background-color 0.2s;
+    }
+    button:hover {
+      background-color: #0056b3;
+    }
+    button:disabled {
+      background-color: #555;
+      cursor: not-allowed;
+    }
+    #result-section {
+      margin-top: 2rem;
+      display: none;
+    }
+    #qr-image {
+      background-color: white;
+      padding: 10px;
+      border-radius: 4px;
+      display: block;
+      margin: 1rem auto;
+      width: auto;
+      max-width: 100%;
+    }
+    #secret-key-container {
+      margin-top: 1rem;
+    }
+    #secret-key {
+      background-color: #333;
+      padding: 0.5rem;
+      border-radius: 4px;
+      font-family: "Courier New", Courier, monospace;
+      letter-spacing: 2px;
+      color: #a5d6a7;
+      word-wrap: break-word;
+    }
+    .message {
+      padding: 1rem;
+      border-radius: 4px;
+      margin-top: 1.5rem;
+      font-weight: bold;
+    }
+    #loading-message {
+      color: #f0ad4e;
+      display: none;
+    }
+    #error-message {
+      background-color: #d9534f20;
+      color: #d9534f;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="container">
+    <h1>User Onboarding</h1>
+    <form id="onboarding-form">
+      <label for="nid-input">National ID (NID)</label>
+      <input type="text" id="nid-input" placeholder="Enter user's NID" required />
+      <button type="submit" id="submit-button">Create Account</button>
+    </form>
+
+    <p id="loading-message" class="message">Generating credentials, please wait...</p>
+    <p id="error-message" class="message"></p>
+
+    <!-- This section will be shown on success -->
+    <div id="result-section">
+      <h2>Onboarding Successful!</h2>
+      <p>Have the user scan this QR code with their authenticator app.</p>
+      <img id="qr-image" alt="TOTP QR Code" />
+      <div id="secret-key-container">
+        <p>Or, have them enter this key manually:</p>
+        <code id="secret-key"></code>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const form = document.getElementById('onboarding-form');
+    const nidInput = document.getElementById('nid-input');
+    const submitButton = document.getElementById('submit-button');
+
+    const loadingMessage = document.getElementById('loading-message');
+    const errorMessage = document.getElementById('error-message');
+    const resultSection = document.getElementById('result-section');
+    const qrImage = document.getElementById('qr-image');
+    const secretKeyElement = document.getElementById('secret-key');
+
+    const API_URL = 'http://localhost:3000/admin/users';
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+
+      const nid = nidInput.value.trim();
+      if (!nid) {
+        displayError("National ID cannot be empty.");
+        return;
+      }
+
+      resetUI();
+      submitButton.disabled = true;
+      loadingMessage.style.display = 'block';
+
+      try {
+        const response = await fetch(API_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nid: nid }),
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.error || `HTTP error! Status: ${response.status}`);
+        }
+
+        displaySuccess(data);
+      } catch (error) {
+        console.error('Onboarding failed:', error);
+        displayError(error.message);
+      } finally {
+        loadingMessage.style.display = 'none';
+        submitButton.disabled = false;
+      }
+    });
+
+    function displaySuccess(data) {
+      secretKeyElement.textContent = data.totpPlaintextSecret;
+
+      // Use the base64 data URL to show the QR image
+      qrImage.src = data.totpQrCodeDataUrl;
+
+      resultSection.style.display = 'block';
+    }
+
+    function displayError(message) {
+      errorMessage.textContent = message;
+      errorMessage.style.display = 'block';
+    }
+
+    function resetUI() {
+      errorMessage.style.display = 'none';
+      resultSection.style.display = 'none';
+      loadingMessage.style.display = 'none';
+    }
+  </script>
+
+</body>
+</html>
+
+//END OF index.html
+
+//START OF index.js
+// index.js
+
+require('dotenv').config();
+const express = require('express');
+const { PrismaClient } = require('@prisma/client');
+const cors = require('cors');
+const speakeasy = require('speakeasy');
+const QRCode = require('qrcode');
+const jwt = require('jsonwebtoken');
+const rateLimit = require('express-rate-limit');
+const { createNidLookupHash, encryptSecret, decryptSecret } = require('./crypto.service');
+
+const app = express();
+const prisma = new PrismaClient();
+app.use(cors());
+app.use(express.json());
+
+const PORT = process.env.PORT || 3000;
+const SERVICE_NAME = "Philo Test TOTP"; // This will now appear correctly
+const JWT_SECRET = process.env.JWT_SECRET;
+const MAX_LOGIN_ATTEMPTS = 5;
+
+if (!JWT_SECRET) {
+    throw new Error('JWT_SECRET is not defined in environment variables.');
+}
+
+// === MIDDLEWARE ===
+const authLimiter = rateLimit({
+	windowMs: 15 * 60 * 1000,
+	max: 10,
+	standardHeaders: true,
+	legacyHeaders: false,
+    message: { error: 'Too many requests, please try again after 15 minutes.' },
+});
+
+// === ONBOARDING ENDPOINT (CORRECTED) ===
+
+app.post('/admin/users', async (req, res) => {
+    try {
+        const { nid } = req.body;
+        if (!nid || typeof nid !== 'string') {
+            return res.status(400).json({ error: 'National ID (nid) is required.' });
+        }
+
+        const nid_hash = createNidLookupHash(nid);
+
+        const existingUser = await prisma.user.findUnique({ where: { nid_hash } });
+        if (existingUser) {
+            return res.status(409).json({ error: 'A user with this National ID already exists.' });
+        }
+
+        // ======================== FIXED SECTION START ========================
+        //
+        // Step 1: Generate the secret key object.
+        // We only use this to get the raw secret (`.base32`).
+        const secret = speakeasy.generateSecret({
+            length: 20,
+            name: nid, // We still use name here for internal consistency
+        });
+
+        // Step 2: Explicitly generate the OTPAuth URL with the issuer.
+        // This is the key change. It forces the 'issuer' parameter into the URL.
+        const otpauth_url = speakeasy.otpauthURL({
+            secret: secret.base32,
+            encoding: 'base32',
+            label: nid, // The account identifier shown in the app
+            issuer: SERVICE_NAME, // The service name shown in the app
+        });
+
+        // ========================= FIXED SECTION END =========================
+
+        const totp_secret_encrypted = encryptSecret(secret.base32);
+
+        const newUser = await prisma.user.create({
+            data: {
+                nid_hash,
+                totp_secret_encrypted,
+            },
+        });
+
+        // Generate QR code from the correctly-formatted URL
+        const qrCodeDataUrl = await QRCode.toDataURL(otpauth_url);
+
+        console.log(`Successfully created user ${newUser.user_id}.`);
+        res.status(201).json({
+            message: "User account created successfully. Present the following QR code/secret to the user.",
+            userId: newUser.user_id,
+            totpPlaintextSecret: secret.base32, // The secret remains the same
+            totpQrCodeDataUrl: qrCodeDataUrl, // The QR code is now correct
+        });
+
+    } catch (error) {
+        console.error("Error during user creation:", error);
+        res.status(500).json({ error: 'An internal server error occurred.' });
+    }
+});
+
+
+// === AUTHENTICATION ENDPOINT (No changes needed here) ===
+app.post('/auth/token', authLimiter, async (req, res) => {
+    try {
+        const { nid, totpCode } = req.body;
+        if (!nid || !totpCode) {
+            return res.status(400).json({ error: 'NID and TOTP code are required.' });
+        }
+        const nid_hash = createNidLookupHash(nid);
+        const user = await prisma.user.findUnique({ where: { nid_hash } });
+
+        if (!user) {
+            return res.status(401).json({ error: 'Invalid credentials.' });
+        }
+        
+        if (user.is_locked) {
+            return res.status(403).json({ error: 'Account is locked due to too many failed login attempts.' });
+        }
+
+        const decryptedSecret = decryptSecret(user.totp_secret_encrypted);
+
+        const isValid = speakeasy.totp.verify({
+            secret: decryptedSecret,
+            encoding: 'base32',
+            token: totpCode,
+            window: 1,
+        });
+
+        if (!isValid) {
+            const updatedUser = await prisma.user.update({
+                where: { user_id: user.user_id },
+                data: {
+                    failed_login_attempts: { increment: 1 },
+                    is_locked: user.failed_login_attempts + 1 >= MAX_LOGIN_ATTEMPTS,
+                },
+            });
+            if (updatedUser.is_locked) {
+                console.log(`Account for user ${user.user_id} has been locked.`);
+            }
+            return res.status(401).json({ error: 'Invalid credentials.' });
+        }
+
+        await prisma.user.update({
+            where: { user_id: user.user_id },
+            data: {
+                failed_login_attempts: 0,
+                last_login_at: new Date(),
+            },
+        });
+        
+        const token = jwt.sign(
+            { sub: user.user_id },
+            JWT_SECRET,
+            { expiresIn: '1h' }
+        );
+
+        res.status(200).json({ accessToken: token });
+
+    } catch (error) {
+        console.error('Error during authentication:', error);
+        res.status(500).json({ error: 'An internal server error occurred.' });
+    }
+});
+
+
+app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+});
+//END OF index.js
+
+//START OF package.json
+{
+  "name": "id-totp-api",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "@prisma/client": "^5.13.0",
+    "argon2": "^0.40.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-rate-limit": "^8.0.1",
+    "jsonwebtoken": "^9.0.2",
+    "qrcode": "^1.5.3",
+    "speakeasy": "^2.0.0"
+  },
+  "devDependencies": {
+    "prisma": "^5.13.0"
+  }
+}
+
+//END OF package.json
+
+//START OF prisma\migrations\20250804154147_init\migration.sql
+-- CreateTable
+CREATE TABLE "users" (
+    "user_id" UUID NOT NULL,
+    "nid_hash" TEXT NOT NULL,
+    "totp_secret_encrypted" BYTEA NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'ACTIVE',
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "last_login_at" TIMESTAMP(3),
+    "failed_login_attempts" INTEGER NOT NULL DEFAULT 0,
+    "is_locked" BOOLEAN NOT NULL DEFAULT false,
+
+    CONSTRAINT "users_pkey" PRIMARY KEY ("user_id")
+);
+
+-- CreateIndex
+CREATE UNIQUE INDEX "users_nid_hash_key" ON "users"("nid_hash");
+
+//END OF prisma\migrations\20250804154147_init\migration.sql
+
+//START OF signin.html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Sign In</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background-color: #121212; color: #e0e0e0; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
+    .container { width: 100%; max-width: 400px; background-color: #1e1e1e; padding: 2rem; border-radius: 8px; box-shadow: 0 4px 15px rgba(0, 0, 0, 0.5); text-align: center; }
+    h1 { color: #ffffff; margin-bottom: 1.5rem; }
+    form { display: flex; flex-direction: column; gap: 1rem; }
+    label { text-align: left; font-weight: bold; color: #bbbbbb; }
+    input { padding: 0.8rem; border-radius: 4px; border: 1px solid #444; background-color: #333; color: #e0e0e0; font-size: 1rem; letter-spacing: 2px; }
+    input:disabled { background-color: #444; cursor: not-allowed; }
+    button { padding: 0.8rem; border-radius: 4px; border: none; background-color: #28a745; color: white; font-size: 1rem; font-weight: bold; cursor: pointer; transition: background-color 0.2s; }
+    button:hover { background-color: #218838; }
+    button:disabled { background-color: #555; cursor: not-allowed; }
+    .message { padding: 1rem; border-radius: 4px; margin-top: 1.5rem; font-weight: bold; display: none; }
+    #error-message { background-color: #d9534f20; color: #d9534f; }
+    #success-message { background-color: #28a74520; color: #28a745; word-break: break-all; }
+  </style>
+</head>
+<body>
+
+  <div class="container">
+    <h1>Sign In</h1>
+    <form id="signin-form">
+      <label for="nid-input">National ID (NID)</label>
+      <input type="text" id="nid-input" placeholder="Enter your NID" required />
+
+      <label for="totp-input">Authenticator Code</label>
+      <input type="text" id="totp-input" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6-digit code" required />
+
+      <button type="submit" id="submit-button">Sign In</button>
+    </form>
+
+    <p id="error-message" class="message"></p>
+    <div id="success-message" class="message">
+        <strong>Success!</strong> Your access token is:
+        <pre><code id="jwt-token"></code></pre>
+    </div>
+  </div>
+
+  <!-- Include the external JavaScript file -->
+  <script src="signin.js" defer></script>
+
+</body>
+</html>
+//END OF signin.html
+
+//START OF signin.js
+const form = document.getElementById('signin-form');
+const nidInput = document.getElementById('nid-input');
+const totpInput = document.getElementById('totp-input');
+const submitButton = document.getElementById('submit-button');
+
+const errorMessage = document.getElementById('error-message');
+const successMessage = document.getElementById('success-message');
+const jwtTokenElement = document.getElementById('jwt-token');
+
+const API_URL = 'http://localhost:3000/auth/token';
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+
+  const nid = nidInput.value.trim();
+  const totpCode = totpInput.value.trim();
+
+  if (!nid || !totpCode) {
+    displayError("All fields are required.");
+    return;
+  }
+
+  resetUI();
+  submitButton.disabled = true;
+  submitButton.textContent = 'Verifying...';
+  
+  let isRateLimited = false;
+
+  try {
+    const response = await fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nid, totpCode }),
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      // Special handling for 429 Too Many Requests
+      if (response.status === 429) {
+        isRateLimited = true;
+        displayError(`Sign-in failed: Error: ${data.error || 'Too many requests, please try again later.'}`);
+        // Disable the form completely to prevent further attempts
+        nidInput.disabled = true;
+        totpInput.disabled = true;
+        // The submit button is already disabled and will not be re-enabled.
+      } else {
+        // For other errors (401, 403, 400), display a generic message for security.
+        displayError("Invalid NID or authenticator code.");
+      }
+    } else {
+      displaySuccess(data.accessToken);
+    }
+  } catch (error) {
+    console.error('Sign-in failed:', error);
+    // This catch block handles network errors or JSON parsing errors.
+    displayError("An unexpected error occurred. Please check your connection and try again.");
+  } finally {
+    // Only re-enable the button if the user is NOT rate-limited.
+    if (!isRateLimited) {
+      submitButton.disabled = false;
+      submitButton.textContent = 'Sign In';
+    }
+  }
+});
+
+function displaySuccess(token) {
+  jwtTokenElement.textContent = token;
+  successMessage.style.display = 'block';
+}
+
+function displayError(message) {
+  errorMessage.textContent = message;
+  errorMessage.style.display = 'block';
+}
+
+function resetUI() {
+  errorMessage.style.display = 'none';
+  successMessage.style.display = 'none';
+  jwtTokenElement.textContent = '';
+}
+//END OF signin.js
+
+//END OF FILES

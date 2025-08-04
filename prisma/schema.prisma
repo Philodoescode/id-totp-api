@@ -1,0 +1,23 @@
+// prisma/schema.prisma
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  user_id               String    @id @default(uuid()) @db.Uuid
+  nid_hash              String    @unique
+  totp_secret_encrypted Bytes     // This will map to BYTEA in PostgreSQL
+  status                String    @default("ACTIVE")
+  created_at            DateTime  @default(now())
+  last_login_at         DateTime?
+  failed_login_attempts Int       @default(0)
+  is_locked             Boolean   @default(false)
+
+  @@map("users") // Maps this model to the "users" table
+}
